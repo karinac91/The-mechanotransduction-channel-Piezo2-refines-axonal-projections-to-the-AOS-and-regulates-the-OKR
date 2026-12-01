@@ -1,0 +1,238 @@
+---
+title: "Hoxd10.UPDATED"
+output: html_document
+---
+
+Load Seurat and set the working directory
+```{r}
+library(Seurat)
+library(cowplot)
+library(ggbiplot)
+library(dplyr)
+library(gridExtra)
+library(tsne)
+library(corrplot)
+library(reshape)
+library(openxlsx)
+
+setwd("C:/Users/james/Downloads/RNAseq for James/RNAseq for James/cuffnorm_output_hd10")
+#readRDS(file = "/Users/nataliehamilton/Desktop/Hoxd10.UPDATED.rds")
+hoxd10 <- readRDS(file = "F:/Lab/hoxd10-gfp data/Hoxd10.UPDATED.rds")
+```
+
+
+Create an annotated expression matrix from cuffnorm output
+```{r}
+hoxd10.fpkms <- read.delim("genes.fpkm_table",row.names=1)
+hoxd10.fpkms <- hoxd10.fpkms[,order(colnames(hoxd10.fpkms),decreasing=FALSE)]
+hoxd10.fpkms <- hoxd10.fpkms[order(rownames(hoxd10.fpkms),decreasing=FALSE),]
+hoxd10.fpkms <- as.matrix(hoxd10.fpkms)
+
+gene_ann <- read.delim("genes.attr_table")
+rownames(gene_ann) <- gene_ann$tracking_id
+gene_ann <- gene_ann[order(rownames(gene_ann),decreasing=FALSE),]
+rownames(hoxd10.fpkms) <- gene_ann$gene_short_name
+rownames(hoxd10.fpkms) <- make.names(rownames(hoxd10.fpkms),unique=TRUE)
+
+sample_ann<-read.delim("samples.table")
+rownames(sample_ann)<-sample_ann$sample_id
+sample_ann=sample_ann[order(rownames(sample_ann),decreasing=FALSE),]
+
+master_cell_sheet<-read.delim("sample_info.txt",stringsAsFactors=F)
+rownames(master_cell_sheet)<-master_cell_sheet$sample_id
+master_cell_sheet=master_cell_sheet[order(rownames(master_cell_sheet),decreasing=FALSE),]
+sample_info<-merge(sample_ann,master_cell_sheet,by.x=0,by.y='sample_id',all.x=TRUE,sort=FALSE)
+rownames(sample_info)<-sample_info$sample_id
+sample_info<-sample_info[,-1]
+
+# Remove outliers identified by TAK
+hoxd10.fpkms <- subset(hoxd10.fpkms, select=-c(P21_16, P21_69, P21_97, P7_242, P7_99, P21_15, P21_2, P7_201, E18.5_49, P14_70, P21_50, P21_65, P21_40, P21_109, P7_92, E18.5_139, E18.5_155, P14_31, E18.5_105, P7_18))
+sample_ann <- sample_ann[!rownames(sample_ann) %in% c("P21_16", "P21_69", "P21_97", "P7_242", "P7_99", "P21_15", "P21_2", "P7_201", "E18.5_49", "P14_70", "P21_50", "P21_65", "P21_40", "P21_109", "P7_92", "E18.5_139", "E18.5_155", "P14_31", "E18.5_105", "P7_18"), ]
+
+```
+
+
+Create a Seurat object "hoxd10" 
+```{r}
+hoxd10 <- CreateSeuratObject(counts = hoxd10.fpkms, min.cells = 3, min.features = 200, project = "Hoxd10", assay = "RNA")
+```
+
+
+Remove unwanted cell types
+```{r}
+hoxd10 <- subset(x = hoxd10, subset = Rcvrn <= 0) # remove rods
+hoxd10 <- subset(x = hoxd10, subset = Pde6g <= 0) # remove rods
+hoxd10 <- subset(x = hoxd10, subset = Opn4 <= 0) # remove ipRGCs
+hoxd10 <- subset(x = hoxd10, subset = Eomes <= 0) # remove ipRGCs
+hoxd10 <- subset(x = hoxd10, subset = Rbpms > 0) # remove other non-RGCs 
+hoxd10 <- subset(x = hoxd10, subset = Cx3cr1 <= 0) # remove microglia/macrophages/monocytes
+hoxd10 <- subset(x = hoxd10, subset = Prox1 <= 0) # remove amacrine cells 
+hoxd10 <- subset(x = hoxd10, subset = Otx2 <= 0) # remove bipolar cells
+hoxd10 <- subset(x = hoxd10, subset = Vsx2 <= 0) # remove bipolar cells 
+```
+
+
+QC metrics and filtering 
+#nFeature_RNA: number of unique genes
+#nCount_RNA: number of total molecules 
+#percent.mt: percentage of counts originating from mitochondrial genome
+```{r}
+# Mitochondrial genes 
+mito.genes <- grep(pattern = "^MT-", x = rownames(hoxd10@assays[["RNA"]]), value = TRUE)
+percent.mito <- Matrix::colSums(hoxd10@assays[["RNA"]][mito.genes,])/Matrix::colSums(hoxd10@assays[["RNA"]])
+hoxd10 <- AddMetaData(object = hoxd10, metadata = percent.mito, col.name = "percent.mito")
+hoxd10 <- AddMetaData(object = hoxd10, metadata = sample_info, col.name = colnames(sample_info))
+
+# Unique genes detected/cell: set to (5000-12500)
+hoxd10 <- subset(hoxd10, subset = nFeature_RNA > 5000 & nFeature_RNA < 12500)
+
+# Total number of molecules detected/cell: set to (1-1000000)
+hoxd10 <- subset(hoxd10, subset = nCount_RNA > 1 & nFeature_RNA < 1250000)
+
+# Visualize QC metrics 
+VlnPlot(object = hoxd10, features = c("nFeature_RNA", "nCount_RNA", "percent.mito"), ncol = 3)
+hoxd10.qc.plot1 <- FeatureScatter(hoxd10, feature1 = "nCount_RNA", feature2 = "percent.mito")
+hoxd10.qc.plot2 <- FeatureScatter(hoxd10, feature1 = "nCount_RNA", feature2 = "nFeature_RNA")
+hoxd10.qc.plot1 + hoxd10.qc.plot2
+
+```
+
+
+Normalize, scale, and find variable features
+```{r}
+#Normalize the data
+hoxd10 <- NormalizeData(object = hoxd10, normalization.method = "LogNormalize", scale.factor = 10000)
+
+#Find variable features
+hoxd10 <- FindVariableFeatures(object = hoxd10, mean.function = ExpMean, dispersion.function = LogVMR, mean.cutoff = c(0.0125, 3), dispersion.cutoff = c(0.5,2), nfeatures = 2000)
+top10 <- head(VariableFeatures(hoxd10), 10)
+top10 
+##[1] "Npy"      "Gm21297"  "Mir703"   "Gm21769"  "Gm49326"  "Gm14287"  "Auts2"    "Mir670hg" "Gm49330"  "Gm48667"
+
+#Scale the data 
+hoxd10 <- ScaleData(object = hoxd10, vars.to.regress = c("nFeature_RNA", "nCount_RNA", "block", "plate", "run"))
+all.genes <- rownames(hoxd10)
+hoxd10 <- ScaleData(hoxd10, features = all.genes)
+hoxd10 <- ScaleData(object = hoxd10, vars.to.regress = c("orig.ident"))
+
+
+```
+
+
+Run PCA and UMAP embedding 
+#DimPlot reference: https://satijalab.org/seurat/reference/dimplot
+```{r}
+hoxd10 <- RunPCA(hoxd10, features = VariableFeatures(object = hoxd10))
+print(hoxd10[["pca"]], dims = 1:5, nfeatures = 5)
+#VizDimLoadings(hoxd10, dims = 1:2, reduction = "pca")
+#DimPlot(hoxd10, reduction = "pca", group.by = "orig.ident")
+
+# Heatmap for PC1 
+#DimHeatmap(hoxd10, dims = 1, cells = 500, balanced = TRUE)
+#DimHeatmap(hoxd10, dims = 1:15, cells = 500, balanced = TRUE)
+
+hoxd10 <- FindNeighbors(hoxd10, dims = 1:20)
+hoxd10 <- FindClusters(hoxd10, resolution = 0.8)
+
+
+hoxd10 <- RunUMAP(hoxd10, dims = 1:20, spread = 4)
+DimPlot(hoxd10, reduction = "umap", label = "TRUE", cols = c("deeppink3", "olivedrab3", "lightseagreen"))
+
+saveRDS(hoxd10, file = "/Users/nataliehamilton/Desktop/Hoxd10.UPDATED.rds")
+
+
+# The FindClusters function contains a resolution parameter that sets the ‘granularity’ of the downstream clustering, with increased values leading to a greater number of clusters. We find that setting this parameter between 0.4-1.2 typically returns good results for single-cell datasets of around 3K cells.
+
+```
+
+
+Find and visualize cluster markers 
+```{r}
+hoxd10.markers <- FindAllMarkers(hoxd10, only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.25)
+hoxd10.markers %>% group_by(cluster) %>% top_n(n = 2, wt = avg_logFC)
+
+# Find all markers for each individual cluster 
+hoxd10.cluster0.markers <- FindMarkers(hoxd10, ident.1 = 0, min.pct = 0.25, only.pos = TRUE)
+head(hoxd10.cluster0.markers, n = 10)
+hoxd10.cluster1.markers <- FindMarkers(hoxd10, ident.1 = 1, min.pct = 0.25, only.pos = TRUE)
+head(hoxd10.cluster1.markers, n = 10)
+hoxd10.cluster2.markers <- FindMarkers(hoxd10, ident.1 = 2, min.pct = 0.25, only.pos = TRUE)
+head(hoxd10.cluster2.markers, n = 10)
+
+# Violin Plots
+VlnPlot(hoxd10, features = c("Rbpms", "Tubb3"), cols = c("magenta", "green", "cyan"))
+
+VlnPlot(hoxd10, features = c("Rbpms", "Tubb3"), cols = c("deeppink3", "olivedrab3", "lightseagreen"))
+VlnPlot(hoxd10, features = c("Ptprk", "Ptprm", "Ptprt"), cols = c("deeppink3", "olivedrab3", "lightseagreen"))
+VlnPlot(hoxd10, features = c("Ptprk"), cols = c("deeppink3", "olivedrab3", "lightseagreen"))
+VlnPlot(hoxd10, features = c("Ptprt"), slot = "counts", log = TRUE)
+
+# Feature Plots
+FeaturePlot(hoxd10, features = c("Ptprk", "Ptprm", "Ptprt"))
+
+# Heatmap
+top10 <- hoxd10.markers %>% group_by(cluster) %>% top_n(n = 10, wt = avg_logFC)
+DoHeatmap(hoxd10, features = top10$gene) + NoLegend()
+
+#Ridgeplot
+RidgePlot(hoxd10, features = c("Ptprm", "Ptprk", "Ptprt"), cols = c("deeppink3", "olivedrab3", "lightseagreen"))
+
+
+
+
+```
+
+
+Re-assigning cluster names
+```{r}
+new.cluster.ids <- c("Down", "Up", "Forward?")
+names(new.cluster.ids) <- levels(hoxd10)
+hoxd10 <- RenameIdents(hoxd10, new.cluster.ids)
+DimPlot(hoxd10, reduction = "umap", label = TRUE, pt.size = 0.5, cols = c("deeppink3", "olivedrab3", "lightseagreen"), label.size=5) 
+
+#get cell clusters
+cells.use.up <- WhichCells(object = hoxd10, ident = "Up")
+cells.use.down <- WhichCells(object = hoxd10, ident = "Down")
+cells.use.for <- WhichCells(object = hoxd10, ident = "Forward?")
+
+expr_up <- GetAssayData(object = hoxd10, assay.type = "RNA", slot = "data")[, cells.use.up]
+expr_down <- GetAssayData(object = hoxd10, assay.type = "RNA", slot = "data")[, cells.use.down]
+expr_for <- GetAssayData(object = hoxd10, assay.type = "RNA", slot = "data")[, cells.use.for]
+
+expr_up <- as(Class = 'matrix', object = expr_up)
+expr_down <- as(Class = 'matrix', object = expr_down)
+expr_for <- as(Class = 'matrix', object = expr_for)
+
+up <-colnames(expr_up)
+down <- colnames(expr_down)
+forw <- colnames(expr_for)
+
+length(up)<-length(down)
+length(forw)<-length(down)
+
+cluster_df <- data.frame(Up = up, Down = down, Forward = forw)
+write.csv(x = expr, file = "C:/Users/james/Downloads/RNAseq for James\RNAseq for James\cuffnorm_output_hd10\cluster_df.csv", quote = FALSE)
+
+```
+
+
+Plots for Slit/Robo signaling 
+```{r}
+VlnPlot(hoxd10, features = c("Slit1", "Slit2", "Slit3", "Robo1", "Robo2", "Robo3", "Robo4", "Dcc", "Sdc4"), cols = c("deeppink3", "olivedrab3", "lightseagreen"))
+
+```
+
+Plots for Sema6a/PlexA2/PlexA4
+```{r}
+VlnPlot(hoxd10, features = c("Sema6a", "Plxna2", "Plxna4"), cols = c("deeppink3", "olivedrab3", "lightseagreen"))
+VlnPlot(hoxd10, features = c("Sema6a"), cols = c("deeppink3", "olivedrab3", "lightseagreen"))
+
+```
+
+
+Other plots
+```{r}
+hoxd10$orig.ident <- factor(x = hoxd10$orig.ident, levels = c("E18.5", "P1", "P7", "P14", "P21"))
+VlnPlot(hoxd10, features = c("Sfrp1"), group.by = "orig.ident")
+VlnPlot(hoxd10, features = c("Ptprt"), group.by = "orig.ident")
+```
